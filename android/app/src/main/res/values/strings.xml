@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">ETORF</string>
+    <string name="title_activity_main">ETORF</string>
+    <string name="package_name">com.etorf.app</string>
+    <string name="custom_url_scheme">com.etorf.app</string>
+</resources>
