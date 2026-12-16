@@ -9,7 +9,7 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- SMS (cœur de l'app : lecture des SMS de réception) -->
+    <!-- SMS -->
     <uses-permission android:name="android.permission.READ_SMS" />
     <uses-permission android:name="android.permission.RECEIVE_SMS" />
 
@@ -17,7 +17,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
 
-    <!-- Mises à jour automatiques (installation d'APK) -->
+    <!-- Mises à jour automatiques -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- Synchronisation en arrière-plan -->
@@ -25,11 +25,11 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <!-- Ignorer l'optimisation de batterie (demandé à l'utilisateur) -->
+    <!-- Ignore l'optimisation batterie -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
-    <!-- Vibration -->
-    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Démarrage automatique après reboot -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- ============================================================= -->
     <!-- APPLICATION                                                    -->
@@ -60,7 +60,7 @@
 
         </activity>
 
-        <!-- Provider pour le chargement des fichiers (Capacitor) -->
+        <!-- Provider pour le partage de fichiers (Capacitor + auto-updater) -->
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -82,7 +82,7 @@
             </intent-filter>
         </receiver>
 
-        <!-- Receiver : notification d'installation APK (auto-update) -->
+        <!-- Receiver : téléchargement et installation APK -->
         <receiver
             android:name=".AutoUpdaterReceiver"
             android:enabled="true"
@@ -90,6 +90,20 @@
             <intent-filter>
                 <action android:name="android.intent.action.DOWNLOAD_COMPLETE" />
                 <action android:name="android.intent.action.PACKAGE_INSTALL" />
+                <action android:name="android.intent.action.PACKAGE_REPLACED" />
+                <data android:scheme="package" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Receiver : démarrage automatique après reboot -->
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
         </receiver>
 
