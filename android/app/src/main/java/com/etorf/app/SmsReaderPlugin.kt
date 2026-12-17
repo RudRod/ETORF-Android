@@ -3,7 +3,14 @@ package com.etorf.app
 import android.Manifest
 import android.content.ContentResolver
 import android.database.Cursor
+import android.media.AudioManager
+import android.media.MediaPlayer
+import android.media.RingtoneManager
 import android.net.Uri
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Telephony
 import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
@@ -13,6 +20,7 @@ import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import com.getcapacitor.annotation.Permission
 import com.getcapacitor.annotation.PermissionCallback
+import com.getcapacitor.PermissionState
 
 @CapacitorPlugin(
     name = "SmsReader",
@@ -27,6 +35,9 @@ import com.getcapacitor.annotation.PermissionCallback
     ]
 )
 class SmsReaderPlugin : Plugin() {
+
+    // MediaPlayer courant (pour arrêter le son si besoin)
+    private var alarmPlayer: MediaPlayer? = null
 
     // ===============================================================
     // Permissions
@@ -57,14 +68,12 @@ class SmsReaderPlugin : Plugin() {
 
     @PluginMethod
     fun readRecentSms(call: PluginCall) {
-        if (getPermissionState("sms") != com.getcapacitor.PermissionState.GRANTED) {
+        if (getPermissionState("sms") != PermissionState.GRANTED) {
             call.reject("Permission SMS non accordée")
             return
         }
 
-        // Filtre : depuis un timestamp (ms) fourni par le JS
         val sinceMs = call.getLong("since", 0L) ?: 0L
-        // Filtre : limite max de SMS à lire
         val limit = call.getInt("limit", 100) ?: 100
 
         try {
@@ -114,6 +123,119 @@ class SmsReaderPlugin : Plugin() {
 
         } catch (e: Exception) {
             call.reject("Erreur lecture SMS : ${e.message}", e)
+        }
+    }
+
+    // ===============================================================
+    // SON D'ALARME — pour les alertes urgentes (paiement à valider,
+    // livraison à confirmer)
+    // ===============================================================
+
+    /**
+     * Joue un son d'alarme fort + vibration pendant `durationMs` (défaut 5000ms).
+     * Utilisé quand un paiement urgent doit être validé ou qu'une livraison
+     * approche de son échéance.
+     *
+     * Appel JS : SmsReader.playAlarmSound({ durationMs: 5000, vibrate: true })
+     */
+    @PluginMethod
+    fun playAlarmSound(call: PluginCall) {
+        val durationMs = call.getInt("durationMs", 5000) ?: 5000
+        val shouldVibrate = call.getBoolean("vibrate", true) ?: true
+
+        try {
+            // 1. Arrêter tout son en cours
+            stopAlarmInternal()
+
+            // 2. Récupérer le son d'alarme système (ou sonnerie par défaut)
+            val alarmUri: Uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+
+            // 3. Créer et jouer le MediaPlayer
+            alarmPlayer = MediaPlayer().apply {
+                setDataSource(context, alarmUri)
+                setAudioStreamType(AudioManager.STREAM_ALARM)
+                isLooping = false
+                prepare()
+
+                // Volume max sur le canal alarme
+                setVolume(1.0f, 1.0f)
+
+                setOnCompletionListener {
+                    stopAlarmInternal()
+                }
+
+                start()
+            }
+
+            // 4. Arrêter le son après durationMs
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                stopAlarmInternal()
+            }, durationMs.toLong())
+
+            // 5. Vibrer (pattern alarme)
+            if (shouldVibrate) {
+                triggerVibration(durationMs)
+            }
+
+            call.resolve(JSObject().put("started", true).put("durationMs", durationMs))
+
+        } catch (e: Exception) {
+            call.reject("Erreur lecture alarme : ${e.message}", e)
+        }
+    }
+
+    /**
+     * Arrête le son d'alarme en cours
+     * Appel JS : SmsReader.stopAlarmSound()
+     */
+    @PluginMethod
+    fun stopAlarmSound(call: PluginCall) {
+        stopAlarmInternal()
+        call.resolve(JSObject().put("stopped", true))
+    }
+
+    private fun stopAlarmInternal() {
+        try {
+            alarmPlayer?.let {
+                if (it.isPlaying) it.stop()
+                it.release()
+            }
+            alarmPlayer = null
+        } catch (e: Exception) {
+            // Ignore
+        }
+    }
+
+    private fun triggerVibration(durationMs: Int) {
+        try {
+            val vibrator: Vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vibratorManager = context.getSystemService(VibratorManager::class.java)
+                vibratorManager.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Vibrator::class.java)
+            }
+
+            // Pattern : vibrer 500ms, pause 300ms, répété
+            val pattern = longArrayOf(0, 500, 300, 500, 300, 500, 300)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val effect = VibrationEffect.createWaveform(pattern, 0) // 0 = répéter
+                vibrator.vibrate(effect)
+                // Stopper la vibration après durationMs
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    vibrator.cancel()
+                }, durationMs.toLong())
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(pattern, 0)
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    vibrator.cancel()
+                }, durationMs.toLong())
+            }
+        } catch (e: Exception) {
+            // Ignore — vibration non critique
         }
     }
 
