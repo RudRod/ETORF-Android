@@ -1,5 +1,5 @@
 /* ================================================================ */
-/* ETORF Android — Orchestration principale                        */
+/* ETORF Android — Orchestration principale (avec livraison)       */
 /* ================================================================ */
 
 (function () {
@@ -7,7 +7,14 @@
 
   let currentView = 'loading';
   let currentPendingRequests = [];
+  let currentNeedMaxRequests = [];
+  let currentDeliveryRequests = [];
   let currentAccount = null;
+
+  // Modales — état courant
+  let currentConfirmRequest = null;
+  let currentDeliveryMaxRequest = null;
+  let currentDeliveryConfirmRequest = null;
 
   // ----------------------------------------------------------------
   // Utilitaires UI
@@ -23,12 +30,10 @@
     if (view) view.classList.add('active');
     currentView = name;
 
-    // Header + bottom nav visibles sauf sur loading/login/permissions
     const showChrome = ['dashboard', 'settings'].includes(name);
     $('app-header').classList.toggle('hidden', !showChrome);
     $('bottom-nav').classList.toggle('hidden', !showChrome);
 
-    // Onglet actif de la bottom nav
     document.querySelectorAll('.nav-item').forEach((item) => {
       item.classList.toggle('active', item.dataset.view === name);
     });
@@ -49,7 +54,6 @@
   }
 
   function showToast(message, type = 'info') {
-    // Toast simple en bas de l'écran
     const toast = document.createElement('div');
     toast.style.cssText = `
       position: fixed;
@@ -86,8 +90,18 @@
     return Number(n || 0).toLocaleString('fr-FR');
   }
 
+  function escapeHtml(str) {
+    if (!str) return '';
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#039;');
+  }
+
   // ----------------------------------------------------------------
-  // Statut réseau (indicateur visuel)
+  // Statut réseau
   // ----------------------------------------------------------------
 
   function updateNetworkIndicator() {
@@ -136,7 +150,6 @@
   // ----------------------------------------------------------------
 
   async function refreshPermissionStates() {
-    // SMS
     try {
       const smsPerm = await window.SmsReader.checkPermissions();
       const btn = $('btn-perm-sms');
@@ -150,7 +163,6 @@
       console.warn('[App] check sms perm:', err);
     }
 
-    // Notifications
     try {
       if (window.Capacitor?.Plugins?.LocalNotifications) {
         const notifPerm = await window.Capacitor.Plugins.LocalNotifications.checkPermissions();
@@ -200,7 +212,6 @@
   }
 
   function requestInstallPermission() {
-    // Ouvre les paramètres Android pour autoriser l'installation d'APK
     try {
       window.open('package:com.etorf.app', '_system');
       showToast('Activez "Installer des applications inconnues" puis revenez', 'info');
@@ -241,7 +252,6 @@
       return;
     }
 
-    // On demande les permissions si ce n'est pas encore fait
     const permissionsAccepted = localStorage.getItem(
       window.ETORF_CONFIG.STORAGE_KEYS.permissionsAccepted
     );
@@ -262,14 +272,13 @@
   }
 
   // ----------------------------------------------------------------
-  // Dashboard
+  // Dashboard — chargement
   // ----------------------------------------------------------------
 
   async function loadDashboardData() {
-    // Sync d'abord (non bloquant si erreur)
+    // Sync d'abord (non bloquant)
     try {
       await window.Sync.fullSync((progress) => {
-        // Optionnel : log de progression
         if (progress.stage === 'error') {
           console.warn('[App] Sync error:', progress.error);
         }
@@ -279,20 +288,34 @@
     }
 
     // Récupérer les demandes en attente
-    currentPendingRequests = await window.Sync.fetchPendingRequests();
+    const pending = await window.Sync.fetchPendingRequests();
+
+    // Récupérer aussi les livraisons à préciser / à confirmer
+    const deliveries = await window.Sync.fetchDeliveryRequests();
+
+    currentPendingRequests = pending || [];
+    currentNeedMaxRequests = deliveries?.needMax || [];
+    currentDeliveryRequests = deliveries?.toConfirm || [];
 
     renderPendingRequests();
+    renderNeedMaxRequests();
+    renderDeliveryRequests();
     renderSmsList();
     updateStats();
 
-    // Dernière sync
     const lastSync = window.Sync.getLastSyncAt();
     $('stat-last-sync').textContent = lastSync ? formatDateTime(lastSync) : '—';
-    $('settings-last-sync').textContent = lastSync ? formatDateTime(lastSync) : '—';
-
-    // Statut réseau
-    $('settings-network-status').textContent = navigator.onLine ? 'En ligne' : 'Hors ligne';
   }
+
+  function updateStats() {
+    $('stat-pending').textContent = currentPendingRequests.length;
+    $('stat-delivery').textContent =
+      currentNeedMaxRequests.length + currentDeliveryRequests.length;
+  }
+
+  // ----------------------------------------------------------------
+  // Rendu — Paiements à confirmer
+  // ----------------------------------------------------------------
 
   function renderPendingRequests() {
     const container = $('pending-list');
@@ -310,6 +333,10 @@
 
     container.innerHTML = currentPendingRequests
       .map((pr) => {
+        const isManual =
+          pr.delivery_confirmation_required ||
+          (pr.offer_delivery_type === 'after_payment' && pr.offer_delivery_mechanism === 'manual');
+
         return `
           <div class="pending-card" data-id="${pr.id}">
             <div class="pending-card-header">
@@ -319,6 +346,13 @@
                   <span class="pending-ref">Réf ${pr.reference}</span>
                   ${pr.client_operator ? `<span>${escapeHtml(pr.client_operator)}</span>` : ''}
                 </div>
+                ${
+                  isManual
+                    ? `<div class="pending-meta" style="color:#C98800;margin-top:4px;">
+                        📦 Livraison manuelle requise
+                      </div>`
+                    : ''
+                }
               </div>
               <div class="pending-amount">${formatAmount(pr.amount_expected)} ${pr.currency || 'FCFA'}</div>
             </div>
@@ -333,11 +367,127 @@
       .join('');
   }
 
+  // ----------------------------------------------------------------
+  // Rendu — Livraisons à préciser (temps max non défini)
+  // ----------------------------------------------------------------
+
+  function renderNeedMaxRequests() {
+    const container = $('need-max-list');
+    if (!container) return;
+
+    if (currentNeedMaxRequests.length === 0) {
+      container.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-icon">✅</div>
+          <p class="empty-text">Aucune livraison à préciser</p>
+        </div>
+      `;
+      return;
+    }
+
+    container.innerHTML = currentNeedMaxRequests
+      .map((pr) => {
+        return `
+          <div class="pending-card" style="border-left-color:#F2A900;" data-id="${pr.id}">
+            <div class="pending-card-header">
+              <div>
+                <div class="pending-offer">${escapeHtml(pr.offer_name || 'Offre')}</div>
+                <div class="pending-meta">
+                  <span class="pending-ref">Réf ${pr.reference}</span>
+                  ${
+                    pr.delivery_interval_hours
+                      ? `<span>Intervalle indicatif : ${pr.delivery_interval_hours}h</span>`
+                      : ''
+                  }
+                </div>
+              </div>
+              <div class="pending-amount">${formatAmount(pr.amount_expected)} ${pr.currency || 'FCFA'}</div>
+            </div>
+            <div class="pending-actions">
+              <button class="btn btn-primary" onclick="App.openDeliveryMaxModal('${pr.reference}')">
+                Préciser le temps max
+              </button>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  // ----------------------------------------------------------------
+  // Rendu — Livraisons à confirmer (deadline fixée)
+  // ----------------------------------------------------------------
+
+  function renderDeliveryRequests() {
+    const container = $('delivery-list');
+    if (!container) return;
+
+    if (currentDeliveryRequests.length === 0) {
+      container.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-icon">✅</div>
+          <p class="empty-text">Aucune livraison en cours</p>
+        </div>
+      `;
+      return;
+    }
+
+    const now = Date.now();
+
+    container.innerHTML = currentDeliveryRequests
+      .map((pr) => {
+        const deadline = pr.delivery_deadline_at ? new Date(pr.delivery_deadline_at).getTime() : 0;
+        const msLeft = deadline - now;
+        const isOverdue = msLeft < 0;
+        const isUrgent = msLeft > 0 && msLeft < 5 * 60 * 1000;
+
+        const hoursLeft = Math.floor(msLeft / (60 * 60 * 1000));
+        const minutesLeft = Math.floor((msLeft % (60 * 60 * 1000)) / (60 * 1000));
+
+        const timeLabel = isOverdue
+          ? '⚠️ Dépassée'
+          : `${hoursLeft}h ${minutesLeft}min`;
+
+        const cardStyle = isUrgent
+          ? 'border-left-color:#DC2626; background:#FEE2E2;'
+          : isOverdue
+          ? 'border-left-color:#DC2626; background:#FEE2E2;'
+          : 'border-left-color:#0E7C66;';
+
+        return `
+          <div class="pending-card" style="${cardStyle}" data-id="${pr.id}">
+            <div class="pending-card-header">
+              <div>
+                <div class="pending-offer">${escapeHtml(pr.offer_name || 'Offre')}</div>
+                <div class="pending-meta">
+                  <span class="pending-ref">Réf ${pr.reference}</span>
+                </div>
+                <div class="pending-meta" style="margin-top:4px; color:${isOverdue || isUrgent ? '#991B1B' : '#6B7280'};">
+                  <span>Échéance : ${formatDateTime(pr.delivery_deadline_at)}</span>
+                  <span style="font-weight:600;">${timeLabel}</span>
+                </div>
+              </div>
+              <div class="pending-amount">${formatAmount(pr.amount_expected)} ${pr.currency || 'FCFA'}</div>
+            </div>
+            <div class="pending-actions">
+              <button class="btn btn-primary" onclick="App.openDeliveryConfirmModal('${pr.reference}')">
+                ✅ Confirmer la livraison
+              </button>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  // ----------------------------------------------------------------
+  // Rendu — SMS
+  // ----------------------------------------------------------------
+
   function renderSmsList() {
     const container = $('sms-list');
     if (!container) return;
 
-    // On affiche les 10 derniers SMS depuis localStorage (cache simple)
     const lastSmsRaw = localStorage.getItem('etorf_last_sms_display');
     const sms = lastSmsRaw ? JSON.parse(lastSmsRaw) : [];
 
@@ -367,19 +517,9 @@
       .join('');
   }
 
-  async function updateStats() {
-    // En attente
-    $('stat-pending').textContent = currentPendingRequests.length;
-
-    // Validés aujourd'hui (TODO: appeler un endpoint dédié plus tard)
-    $('stat-validated-today').textContent = '—';
-  }
-
   // ----------------------------------------------------------------
-  // Modale de confirmation
+  // MODALE — Confirmation paiement (existant)
   // ----------------------------------------------------------------
-
-  let currentConfirmRequest = null;
 
   function openConfirmModal(reference) {
     const request = currentPendingRequests.find((r) => r.reference === reference);
@@ -387,7 +527,6 @@
 
     currentConfirmRequest = request;
 
-    // Résumé
     $('modal-summary').innerHTML = `
       <div class="modal-summary-row">
         <span>Offre</span>
@@ -407,7 +546,6 @@
       </div>
     `;
 
-    // Reset des checkboxes
     $('check-amount').checked = false;
     $('check-datetime').checked = false;
     $('check-operator').checked = false;
@@ -476,7 +614,173 @@
   }
 
   // ----------------------------------------------------------------
-  // Modale de mise à jour
+  // NOUVELLE MODALE — Préciser temps max de livraison
+  // ----------------------------------------------------------------
+
+  function openDeliveryMaxModal(reference) {
+    const request = currentNeedMaxRequests.find((r) => r.reference === reference);
+    if (!request) return;
+
+    currentDeliveryMaxRequest = request;
+
+    $('delivery-max-summary').innerHTML = `
+      <div class="modal-summary-row">
+        <span>Offre</span>
+        <span>${escapeHtml(request.offer_name || 'Offre')}</span>
+      </div>
+      <div class="modal-summary-row">
+        <span>Montant</span>
+        <span>${formatAmount(request.amount_expected)} ${request.currency || 'FCFA'}</span>
+      </div>
+      <div class="modal-summary-row">
+        <span>Référence</span>
+        <span class="font-mono">${request.reference}</span>
+      </div>
+      ${
+        request.delivery_interval_hours
+          ? `<div class="modal-summary-row">
+              <span>Intervalle indicatif</span>
+              <span>${request.delivery_interval_hours}h</span>
+            </div>`
+          : ''
+      }
+    `;
+
+    // Pré-remplir avec l'intervalle indicatif si présent
+    $('delivery-max-hours').value = request.delivery_interval_hours || '';
+    hideAlert('delivery-max-error');
+
+    $('modal-delivery-max').classList.remove('hidden');
+  }
+
+  function closeDeliveryMaxModal() {
+    $('modal-delivery-max').classList.add('hidden');
+    currentDeliveryMaxRequest = null;
+  }
+
+  async function submitDeliveryMax() {
+    if (!currentDeliveryMaxRequest) return;
+
+    const hours = parseInt($('delivery-max-hours').value, 10);
+    if (isNaN(hours) || hours < 1 || hours > 720) {
+      showAlert('delivery-max-error', 'Entrez un nombre entre 1 et 720 heures');
+      return;
+    }
+
+    hideAlert('delivery-max-error');
+    $('delivery-max-submit').disabled = true;
+    $('delivery-max-submit').textContent = 'Enregistrement...';
+
+    try {
+      const url = window.buildEndpoint('/api/payment-requests/{ref}/set-delivery-max', {
+        ref: currentDeliveryMaxRequest.reference,
+      });
+
+      const res = await window.Auth.authedFetch(url, {
+        method: 'POST',
+        body: JSON.stringify({ delivery_max_time_hours: hours }),
+        credentials: 'include',
+      });
+
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Erreur lors de la définition');
+      }
+
+      closeDeliveryMaxModal();
+      showToast('Temps max défini ✓', 'success');
+      await loadDashboardData();
+    } catch (err) {
+      showAlert('delivery-max-error', err.message);
+      $('delivery-max-submit').disabled = false;
+      $('delivery-max-submit').textContent = 'Définir le temps max';
+    }
+  }
+
+  // ----------------------------------------------------------------
+  // NOUVELLE MODALE — Confirmer la livraison
+  // ----------------------------------------------------------------
+
+  function openDeliveryConfirmModal(reference) {
+    const request = currentDeliveryRequests.find((r) => r.reference === reference);
+    if (!request) return;
+
+    currentDeliveryConfirmRequest = request;
+
+    $('delivery-confirm-summary').innerHTML = `
+      <div class="modal-summary-row">
+        <span>Offre</span>
+        <span>${escapeHtml(request.offer_name || 'Offre')}</span>
+      </div>
+      <div class="modal-summary-row">
+        <span>Montant</span>
+        <span>${formatAmount(request.amount_expected)} ${request.currency || 'FCFA'}</span>
+      </div>
+      <div class="modal-summary-row">
+        <span>Référence</span>
+        <span class="font-mono">${request.reference}</span>
+      </div>
+      <div class="modal-summary-row">
+        <span>Échéance</span>
+        <span>${formatDateTime(request.delivery_deadline_at)}</span>
+      </div>
+    `;
+
+    $('delivery-confirm-note').value = '';
+    hideAlert('delivery-confirm-error');
+
+    $('modal-delivery-confirm').classList.remove('hidden');
+  }
+
+  function closeDeliveryConfirmModal() {
+    $('modal-delivery-confirm').classList.add('hidden');
+    currentDeliveryConfirmRequest = null;
+  }
+
+  async function submitDeliveryConfirm() {
+    if (!currentDeliveryConfirmRequest) return;
+
+    const note = $('delivery-confirm-note').value.trim();
+
+    hideAlert('delivery-confirm-error');
+    $('delivery-confirm-submit').disabled = true;
+    $('delivery-confirm-submit').textContent = 'Confirmation...';
+
+    try {
+      const url = window.buildEndpoint('/api/payment-requests/{ref}/confirm-delivery', {
+        ref: currentDeliveryConfirmRequest.reference,
+      });
+
+      const res = await window.Auth.authedFetch(url, {
+        method: 'POST',
+        body: JSON.stringify({ note: note || undefined }),
+        credentials: 'include',
+      });
+
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Erreur lors de la confirmation');
+      }
+
+      const concluded = data.data?.delivery?.delivery_concluded;
+
+      closeDeliveryConfirmModal();
+      showToast(
+        concluded
+          ? 'Livraison confirmée — Transaction conclue ✓'
+          : 'Livraison confirmée. En attente du client.',
+        'success'
+      );
+      await loadDashboardData();
+    } catch (err) {
+      showAlert('delivery-confirm-error', err.message);
+      $('delivery-confirm-submit').disabled = false;
+      $('delivery-confirm-submit').textContent = '✅ Confirmer la livraison';
+    }
+  }
+
+  // ----------------------------------------------------------------
+  // Modale mise à jour (existant)
   // ----------------------------------------------------------------
 
   function openUpdateModal(updateInfo) {
@@ -528,7 +832,6 @@
   async function handleInstallUpdate() {
     try {
       await window.AutoUpdater.installUpdate();
-      // L'utilisateur va voir la popup Android, puis l'app redémarre
     } catch (err) {
       showToast('Erreur : ' + err.message, 'error');
     }
@@ -575,20 +878,6 @@
   }
 
   // ----------------------------------------------------------------
-  // Utilitaires
-  // ----------------------------------------------------------------
-
-  function escapeHtml(str) {
-    if (!str) return '';
-    return String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#039;');
-  }
-
-  // ----------------------------------------------------------------
   // Listener SMS entrant (temps réel)
   // ----------------------------------------------------------------
 
@@ -596,7 +885,6 @@
     await window.SmsReader.addSmsListener(async (sms) => {
       console.log('[App] Nouveau SMS entrant:', sms.address);
 
-      // Sauvegarder pour affichage
       const lastSmsRaw = localStorage.getItem('etorf_last_sms_display');
       let smsList = lastSmsRaw ? JSON.parse(lastSmsRaw) : [];
       smsList.unshift({
@@ -607,12 +895,19 @@
       smsList = smsList.slice(0, 20);
       localStorage.setItem('etorf_last_sms_display', JSON.stringify(smsList));
 
-      // Pousser à l'API si connecté
       await window.Sync.handleIncomingSms(sms);
 
-      // Si on est sur le dashboard, rafraîchir l'affichage
       if (currentView === 'dashboard') {
         await loadDashboardData();
+      }
+
+      // Alerte sonore si son d'alarme disponible
+      try {
+        if (window.Capacitor?.Plugins?.SmsReader?.playAlarmSound) {
+          await window.Capacitor.Plugins.SmsReader.playAlarmSound();
+        }
+      } catch (err) {
+        // non bloquant
       }
 
       showToast('Nouveau paiement détecté', 'info');
@@ -620,7 +915,7 @@
   }
 
   // ----------------------------------------------------------------
-  // Vérification de mise à jour au démarrage
+  // Vérification MAJ au démarrage
   // ----------------------------------------------------------------
 
   async function checkUpdateOnStartup() {
@@ -628,7 +923,6 @@
       const result = await window.AutoUpdater.checkForUpdate();
       if (result.updateAvailable) {
         const update = window.AutoUpdater.getPendingUpdate();
-        // On attend un peu avant d'afficher (après le dashboard)
         setTimeout(() => openUpdateModal(update), 3000);
       }
     } catch (err) {
@@ -644,14 +938,12 @@
     console.log('[App] Bootstrap...');
     updateNetworkIndicator();
 
-    // 1. Vérifier la session
     const isLoggedIn = await window.Auth.validateSession();
     if (!isLoggedIn) {
       await goToLogin();
       return;
     }
 
-    // 2. Demander permissions si pas encore fait
     const permissionsAccepted = localStorage.getItem(
       window.ETORF_CONFIG.STORAGE_KEYS.permissionsAccepted
     );
@@ -660,18 +952,14 @@
       return;
     }
 
-    // 3. Lancer le listener SMS
     await startSmsListener();
-
-    // 4. Dashboard
     await goToDashboard();
 
-    // 5. Vérifier les mises à jour (non bloquant)
     setTimeout(() => checkUpdateOnStartup(), 5000);
   }
 
   // ----------------------------------------------------------------
-  // ÉVÉNEMENTS UI (bindings)
+  // ÉVÉNEMENTS UI
   // ----------------------------------------------------------------
 
   function bindEvents() {
@@ -681,7 +969,7 @@
     // Logout
     $('btn-logout').addEventListener('click', handleLogout);
 
-    // Refresh dashboard
+    // Refresh
     $('btn-refresh').addEventListener('click', async () => {
       showToast('Synchronisation...', 'info');
       await loadDashboardData();
@@ -708,13 +996,23 @@
       });
     });
 
-    // Modal confirmation
+    // Modal confirmation paiement
     $('modal-close').addEventListener('click', closeConfirmModal);
     $('modal-cancel').addEventListener('click', closeConfirmModal);
     $('modal-confirm-btn').addEventListener('click', submitConfirmation);
     ['check-amount', 'check-datetime', 'check-operator'].forEach((id) => {
       $(id).addEventListener('change', updateConfirmButtonState);
     });
+
+    // Modal temps max livraison
+    $('delivery-max-close').addEventListener('click', closeDeliveryMaxModal);
+    $('delivery-max-cancel').addEventListener('click', closeDeliveryMaxModal);
+    $('delivery-max-submit').addEventListener('click', submitDeliveryMax);
+
+    // Modal confirmation livraison
+    $('delivery-confirm-close').addEventListener('click', closeDeliveryConfirmModal);
+    $('delivery-confirm-cancel').addEventListener('click', closeDeliveryConfirmModal);
+    $('delivery-confirm-submit').addEventListener('click', submitDeliveryConfirm);
 
     // Modal mise à jour
     $('update-close').addEventListener('click', closeUpdateModal);
@@ -728,13 +1026,15 @@
   }
 
   // ----------------------------------------------------------------
-  // Exposition globale (pour les onclick dans le HTML)
+  // Exposition globale
   // ----------------------------------------------------------------
 
   window.App = window.App || {};
   window.App = {
     ...window.App,
     openConfirmModal,
+    openDeliveryMaxModal,
+    openDeliveryConfirmModal,
     goToDashboard,
     goToSettings,
     goToLogin,
