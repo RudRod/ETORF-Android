@@ -97,7 +97,6 @@
 
       if (!res.ok) {
         if (res.status === 401) {
-          // Session expirée → on laisse le soin à auth.js de gérer
           throw new Error('Session expirée');
         }
         throw new Error(`HTTP ${res.status}`);
@@ -108,6 +107,42 @@
     } catch (err) {
       console.error('[Sync] fetchPendingRequests error:', err);
       return [];
+    }
+  }
+
+  // ----------------------------------------------------------------
+  // Récupération des livraisons en attente
+  // ----------------------------------------------------------------
+
+  /**
+   * Récupère les livraisons en attente (à préciser + à confirmer)
+   * @returns {Promise<{needMax: Array, toConfirm: Array}>}
+   */
+  async function fetchDeliveryRequests() {
+    try {
+      const res = await fetch(
+        window.ETORF_CONFIG.API_BASE_URL + '/api/android/deliveries',
+        {
+          method: 'GET',
+          credentials: 'include',
+        }
+      );
+
+      if (!res.ok) {
+        if (res.status === 401) {
+          throw new Error('Session expirée');
+        }
+        throw new Error(`HTTP ${res.status}`);
+      }
+
+      const data = await res.json();
+      return {
+        needMax: data.data?.need_max_time || [],
+        toConfirm: data.data?.to_confirm || [],
+      };
+    } catch (err) {
+      console.error('[Sync] fetchDeliveryRequests error:', err);
+      return { needMax: [], toConfirm: [] };
     }
   }
 
@@ -184,7 +219,7 @@
   }
 
   // ----------------------------------------------------------------
-  // Auto-sync (appelé par app.js)
+  // Auto-sync
   // ----------------------------------------------------------------
 
   async function autoSync(onProgress) {
@@ -239,6 +274,7 @@
     handleIncomingSms,
     pushSmsToApi,
     fetchPendingRequests,
+    fetchDeliveryRequests,
     getLastSyncAt,
     isSyncInProgress,
   };
