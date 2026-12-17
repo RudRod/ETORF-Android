@@ -10,7 +10,7 @@
 </head>
 <body>
   <!-- ============================================================ -->
-  <!-- HEADER (commun à toutes les vues)                            -->
+  <!-- HEADER                                                       -->
   <!-- ============================================================ -->
   <header id="app-header" class="app-header hidden">
     <div class="header-content">
@@ -143,11 +143,11 @@
       <div class="dashboard-stats">
         <div class="stat-card">
           <div class="stat-value" id="stat-pending">0</div>
-          <div class="stat-label">En attente</div>
+          <div class="stat-label">Paiements en attente</div>
         </div>
         <div class="stat-card">
-          <div class="stat-value" id="stat-validated-today">0</div>
-          <div class="stat-label">Validés aujourd'hui</div>
+          <div class="stat-value" id="stat-delivery">0</div>
+          <div class="stat-label">Livraisons en cours</div>
         </div>
         <div class="stat-card">
           <div class="stat-value" id="stat-last-sync">—</div>
@@ -157,7 +157,8 @@
 
       <div id="dashboard-alert" class="alert hidden"></div>
 
-      <h2 class="section-title">Paiements à confirmer</h2>
+      <!-- SECTION : Paiements à confirmer -->
+      <h2 class="section-title">💰 Paiements à confirmer</h2>
       <div id="pending-list" class="pending-list">
         <div class="empty-state">
           <div class="empty-icon">✅</div>
@@ -165,7 +166,26 @@
         </div>
       </div>
 
-      <h2 class="section-title">Derniers SMS détectés</h2>
+      <!-- SECTION : Livraisons à préciser (temps max non défini) -->
+      <h2 class="section-title">⏱️ Livraisons à préciser</h2>
+      <div id="need-max-list" class="pending-list">
+        <div class="empty-state">
+          <div class="empty-icon">✅</div>
+          <p class="empty-text">Aucune livraison à préciser</p>
+        </div>
+      </div>
+
+      <!-- SECTION : Livraisons à confirmer (deadline fixée) -->
+      <h2 class="section-title">📦 Livraisons à confirmer</h2>
+      <div id="delivery-list" class="pending-list">
+        <div class="empty-state">
+          <div class="empty-icon">✅</div>
+          <p class="empty-text">Aucune livraison en cours</p>
+        </div>
+      </div>
+
+      <!-- SECTION : Derniers SMS -->
+      <h2 class="section-title">📩 Derniers SMS détectés</h2>
       <div id="sms-list" class="sms-list">
         <div class="empty-state">
           <div class="empty-icon">📭</div>
@@ -233,7 +253,7 @@
   </section>
 
   <!-- ============================================================ -->
-  <!-- VUE 6 : MODAL CONFIRMATION                                   -->
+  <!-- MODAL CONFIRMATION PAIEMENT                                  -->
   <!-- ============================================================ -->
   <div id="modal-confirm" class="modal hidden">
     <div class="modal-content">
@@ -275,7 +295,97 @@
   </div>
 
   <!-- ============================================================ -->
-  <!-- VUE 7 : MODAL MISE À JOUR                                    -->
+  <!-- MODAL PRÉCISER TEMPS MAX DE LIVRAISON                        -->
+  <!-- ============================================================ -->
+  <div id="modal-delivery-max" class="modal hidden">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 class="modal-title">Préciser le temps max de livraison</h2>
+        <button id="delivery-max-close" class="icon-btn">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="delivery-max-summary" class="modal-summary"></div>
+
+        <div class="alert alert-warning">
+          <strong>⏱️ Action requise</strong>
+          <p style="margin-top: 6px;">
+            Vous avez validé ce paiement. Précisez le temps max approximatif
+            pour satisfaire le client. Il sera notifié et devra confirmer la
+            réception.
+          </p>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label">Temps max (heures)</label>
+          <input
+            type="number"
+            id="delivery-max-hours"
+            class="form-input"
+            min="1"
+            max="720"
+            placeholder="Ex : 24"
+          />
+          <p style="font-size: 12px; color: #6B7280; margin-top: 6px;">
+            Entre 1 et 720 heures (30 jours max).
+            Une alerte finale sera envoyée 5 min avant l'échéance.
+          </p>
+        </div>
+
+        <div id="delivery-max-error" class="alert alert-error hidden"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="delivery-max-cancel" class="btn btn-secondary">Annuler</button>
+        <button id="delivery-max-submit" class="btn btn-primary">
+          Définir le temps max
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============================================================ -->
+  <!-- MODAL CONFIRMER LIVRAISON                                    -->
+  <!-- ============================================================ -->
+  <div id="modal-delivery-confirm" class="modal hidden">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 class="modal-title">Confirmer la livraison</h2>
+        <button id="delivery-confirm-close" class="icon-btn">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="delivery-confirm-summary" class="modal-summary"></div>
+
+        <div class="alert alert-info">
+          <strong>✅ Confirmation de livraison</strong>
+          <p style="margin-top: 6px;">
+            Confirmez que vous avez bien livré le client. Il recevra une
+            alerte pour confirmer de son côté. La transaction sera conclue
+            dès que les deux parties auront confirmé.
+          </p>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label">Note (optionnel)</label>
+          <textarea
+            id="delivery-confirm-note"
+            class="form-input"
+            rows="2"
+            placeholder="Ex : Colis livré en main propre"
+          ></textarea>
+        </div>
+
+        <div id="delivery-confirm-error" class="alert alert-error hidden"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="delivery-confirm-cancel" class="btn btn-secondary">Annuler</button>
+        <button id="delivery-confirm-submit" class="btn btn-primary">
+          ✅ Confirmer la livraison
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============================================================ -->
+  <!-- MODAL MISE À JOUR                                            -->
   <!-- ============================================================ -->
   <div id="modal-update" class="modal hidden">
     <div class="modal-content">
@@ -346,4 +456,4 @@
   <script src="js/sync.js"></script>
   <script src="js/app.js"></script>
 </body>
-  </html>
+          </html>
