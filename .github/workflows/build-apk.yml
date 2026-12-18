@@ -5,13 +5,12 @@ on:
     branches: [main]
     tags:
       - 'v*'
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       version_name:
         description: 'Version name (ex: 1.0.0)'
         required: false
+        default: '1.0.0'
         type: string
 
 permissions:
@@ -22,78 +21,55 @@ jobs:
     name: Build APK
     runs-on: ubuntu-latest
 
+    env:
+      # Secrets promus au niveau job (interdit dans les if: au niveau step)
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+
     steps:
-      # -----------------------------------------------------------------
-      # 1. Checkout
-      # -----------------------------------------------------------------
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      # -----------------------------------------------------------------
-      # 2. Setup Node.js
-      # -----------------------------------------------------------------
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
         with:
           node-version: '20'
           cache: 'npm'
 
-      # -----------------------------------------------------------------
-      # 3. Setup Java 17
-      # -----------------------------------------------------------------
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
-      # -----------------------------------------------------------------
-      # 4. Setup Android SDK
-      # -----------------------------------------------------------------
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
-      # -----------------------------------------------------------------
-      # 5. Install dependencies
-      # -----------------------------------------------------------------
       - name: Install npm dependencies
         run: npm ci
 
-      # -----------------------------------------------------------------
-      # 6. Build web assets
-      # -----------------------------------------------------------------
       - name: Build web assets
         run: npm run build
         continue-on-error: true
 
-      # -----------------------------------------------------------------
-      # 7. Sync Capacitor
-      # -----------------------------------------------------------------
       - name: Sync Capacitor Android
         run: npx cap sync android
 
-      # -----------------------------------------------------------------
-      # 8. Décoder le keystore
-      # -----------------------------------------------------------------
+      # Décoder le keystore (condition sur env.KEYSTORE_BASE64, pas secrets.X)
       - name: Decode keystore
-        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        if: ${{ env.KEYSTORE_BASE64 != '' }}
         run: |
           echo "$KEYSTORE_BASE64" | base64 --decode > $RUNNER_TEMP/etorf-release.jks
 
-      # -----------------------------------------------------------------
-      # 9. Build APK release
-      # -----------------------------------------------------------------
+      # Build APK signé
       - name: Build release APK
-        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        if: ${{ env.KEYSTORE_BASE64 != '' }}
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/etorf-release.jks
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         working-directory: android
         run: |
           chmod +x ./gradlew
@@ -104,21 +80,17 @@ jobs:
             -Pandroid.injected.signing.key.password="$KEY_PASSWORD" \
             --no-daemon
 
-      # -----------------------------------------------------------------
-      # 10. Vérifier la signature
-      # -----------------------------------------------------------------
+      # Vérifier la signature
       - name: Verify APK signature
-        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        if: ${{ env.KEYSTORE_BASE64 != '' }}
         run: |
           APK_PATH=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
           echo "APK built: $APK_PATH"
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs "$APK_PATH"
 
-      # -----------------------------------------------------------------
-      # 11. Calculer SHA-256 + renommer
-      # -----------------------------------------------------------------
+      # Calculer SHA-256 + renommer
       - name: Prepare APK + SHA-256
-        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        if: ${{ env.KEYSTORE_BASE64 != '' }}
         id: prep
         run: |
           APK_PATH=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
@@ -133,22 +105,18 @@ jobs:
           echo "size=$SIZE" >> $GITHUB_OUTPUT
           echo "version_name=$VERSION_NAME" >> $GITHUB_OUTPUT
 
-      # -----------------------------------------------------------------
-      # 12. Upload artefact (toujours)
-      # -----------------------------------------------------------------
+      # Upload artefact
       - name: Upload APK artifact
-        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        if: ${{ env.KEYSTORE_BASE64 != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: etorf-apk-${{ github.run_number }}
           path: ${{ steps.prep.outputs.apk_path }}
           retention-days: 30
 
-      # -----------------------------------------------------------------
-      # 13. Créer la Release GitHub (si tag v* OU release published)
-      # -----------------------------------------------------------------
+      # Créer la Release GitHub (uniquement si tag v*)
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') && secrets.KEYSTORE_BASE64 != ''
+        if: startsWith(github.ref, 'refs/tags/v') && env.KEYSTORE_BASE64 != ''
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ steps.prep.outputs.apk_path }}
@@ -168,35 +136,3 @@ jobs:
 
             Vérifiez le SHA-256 avec :
             `sha256sum etorf-${{ steps.prep.outputs.version_name }}.apk`
-
-      # -----------------------------------------------------------------
-      # 14. Mettre à jour releases.json sur main
-      # -----------------------------------------------------------------
-      - name: Update releases.json
-        if: startsWith(github.ref, 'refs/tags/v') && secrets.KEYSTORE_BASE64 != ''
-        run: |
-          VERSION_NAME="${{ steps.prep.outputs.version_name }}"
-          SHA256="${{ steps.prep.outputs.sha256 }}"
-          TAG="${GITHUB_REF#refs/tags/}"
-          APK_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/etorf-${VERSION_NAME}.apk"
-
-          CURRENT_CODE=$(grep "versionCode" android/app/build.gradle | head -n 1 | grep -oE '[0-9]+')
-          NEW_CODE=$((CURRENT_CODE + 1))
-          sed -i "s/versionCode ${CURRENT_CODE}/versionCode ${NEW_CODE}/" android/app/build.gradle
-
-          mkdir -p src/android
-          cat > src/android/releases.json <<EOF
-          {
-            "versionCode": ${NEW_CODE},
-            "versionName": "${VERSION_NAME}",
-            "apkUrl": "${APK_URL}",
-            "sha256": "${SHA256}",
-            "publishedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          }
-          EOF
-
-          git config user.name "ETORF Bot"
-          git config user.email "bot@etorf.app"
-          git add android/app/build.gradle src/android/releases.json
-          git commit -m "chore(release): v${VERSION_NAME} (versionCode ${NEW_CODE})" || true
-          git push origin HEAD:main || true
