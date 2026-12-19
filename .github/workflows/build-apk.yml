@@ -22,57 +22,98 @@ jobs:
     runs-on: ubuntu-latest
 
     env:
-      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
       KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
       KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
       KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      KEYSTORE_ENCRYPT_PASSWORD: ${{ secrets.KEYSTORE_ENCRYPT_PASSWORD }}
 
     steps:
+      # -----------------------------------------------------------------
+      # 1. Checkout (v6.0.3 pour compatibilité SHA-256)
+      # -----------------------------------------------------------------
       - name: Checkout repository
         uses: actions/checkout@v6.0.3
         with:
           fetch-depth: 0
 
+      # -----------------------------------------------------------------
+      # 2. Setup Node.js 20 (sans cache npm — pas de package-lock.json)
+      # -----------------------------------------------------------------
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
         with:
           node-version: '20'
 
+      # -----------------------------------------------------------------
+      # 3. Setup Java 17
+      # -----------------------------------------------------------------
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
+      # -----------------------------------------------------------------
+      # 4. Setup Android SDK (uniquement platform-tools — tools obsolète)
+      # -----------------------------------------------------------------
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools'
 
+      # -----------------------------------------------------------------
+      # 5. Setup Gradle (pour générer le wrapper)
+      # -----------------------------------------------------------------
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # -----------------------------------------------------------------
+      # 6. Install npm dependencies (npm install — pas de lockfile)
+      # -----------------------------------------------------------------
       - name: Install npm dependencies
         run: npm install --no-audit --no-fund
 
+      # -----------------------------------------------------------------
+      # 7. Build web assets (optionnel)
+      # -----------------------------------------------------------------
       - name: Build web assets
         run: npm run build
         continue-on-error: true
 
+      # -----------------------------------------------------------------
+      # 8. Sync Capacitor Android
+      # -----------------------------------------------------------------
       - name: Sync Capacitor Android
         run: npx cap sync android
 
+      # -----------------------------------------------------------------
+      # 9. Générer le Gradle Wrapper (gradlew absent du repo)
+      # -----------------------------------------------------------------
       - name: Generate Gradle Wrapper
         working-directory: android
         run: gradle wrapper --gradle-version 8.5 --distribution-type all
 
-      - name: Decode keystore
-        if: ${{ env.KEYSTORE_BASE64 != '' }}
+      # -----------------------------------------------------------------
+      # 10. Déchiffrer le keystore (fichier .jks.enc commité dans le repo)
+      # -----------------------------------------------------------------
+      - name: Decrypt keystore
+        if: ${{ env.KEYSTORE_ENCRYPT_PASSWORD != '' }}
         run: |
-          echo "$KEYSTORE_BASE64" | base64 --decode > $RUNNER_TEMP/etorf-release.jks
+          if [ ! -f etorf-release.jks.enc ]; then
+            echo "❌ Fichier etorf-release.jks.enc introuvable dans le repo"
+            exit 1
+          fi
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 \
+            -in etorf-release.jks.enc \
+            -out $RUNNER_TEMP/etorf-release.jks \
+            -pass pass:"$KEYSTORE_ENCRYPT_PASSWORD"
+          ls -la $RUNNER_TEMP/etorf-release.jks
 
+      # -----------------------------------------------------------------
+      # 11. Build APK release signé
+      # -----------------------------------------------------------------
       - name: Build release APK
-        if: ${{ env.KEYSTORE_BASE64 != '' }}
+        if: ${{ env.KEYSTORE_ENCRYPT_PASSWORD != '' }}
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/etorf-release.jks
         working-directory: android
@@ -85,15 +126,21 @@ jobs:
             -Pandroid.injected.signing.key.password="$KEY_PASSWORD" \
             --no-daemon
 
+      # -----------------------------------------------------------------
+      # 12. Vérifier la signature APK
+      # -----------------------------------------------------------------
       - name: Verify APK signature
-        if: ${{ env.KEYSTORE_BASE64 != '' }}
+        if: ${{ env.KEYSTORE_ENCRYPT_PASSWORD != '' }}
         run: |
           APK_PATH=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
           echo "APK built: $APK_PATH"
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs "$APK_PATH"
 
+      # -----------------------------------------------------------------
+      # 13. Calculer SHA-256 + renommer
+      # -----------------------------------------------------------------
       - name: Prepare APK + SHA-256
-        if: ${{ env.KEYSTORE_BASE64 != '' }}
+        if: ${{ env.KEYSTORE_ENCRYPT_PASSWORD != '' }}
         id: prep
         run: |
           APK_PATH=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
@@ -108,16 +155,22 @@ jobs:
           echo "size=$SIZE" >> $GITHUB_OUTPUT
           echo "version_name=$VERSION_NAME" >> $GITHUB_OUTPUT
 
+      # -----------------------------------------------------------------
+      # 14. Upload APK en artefact (toujours)
+      # -----------------------------------------------------------------
       - name: Upload APK artifact
-        if: ${{ env.KEYSTORE_BASE64 != '' }}
+        if: ${{ env.KEYSTORE_ENCRYPT_PASSWORD != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: etorf-apk-${{ github.run_number }}
           path: ${{ steps.prep.outputs.apk_path }}
           retention-days: 30
 
+      # -----------------------------------------------------------------
+      # 15. Créer la Release GitHub (uniquement sur tag v*)
+      # -----------------------------------------------------------------
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') && env.KEYSTORE_BASE64 != ''
+        if: startsWith(github.ref, 'refs/tags/v') && env.KEYSTORE_ENCRYPT_PASSWORD != ''
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ steps.prep.outputs.apk_path }}
@@ -137,3 +190,35 @@ jobs:
 
             Vérifiez le SHA-256 avec :
             `sha256sum etorf-${{ steps.prep.outputs.version_name }}.apk`
+
+      # -----------------------------------------------------------------
+      # 16. Mettre à jour releases.json sur main
+      # -----------------------------------------------------------------
+      - name: Update releases.json
+        if: startsWith(github.ref, 'refs/tags/v') && env.KEYSTORE_ENCRYPT_PASSWORD != ''
+        run: |
+          VERSION_NAME="${{ steps.prep.outputs.version_name }}"
+          SHA256="${{ steps.prep.outputs.sha256 }}"
+          TAG="${GITHUB_REF#refs/tags/}"
+          APK_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/etorf-${VERSION_NAME}.apk"
+
+          CURRENT_CODE=$(grep "versionCode" android/app/build.gradle | head -n 1 | grep -oE '[0-9]+')
+          NEW_CODE=$((CURRENT_CODE + 1))
+          sed -i "s/versionCode ${CURRENT_CODE}/versionCode ${NEW_CODE}/" android/app/build.gradle
+
+          mkdir -p src/android
+          cat > src/android/releases.json <<EOF
+          {
+            "versionCode": ${NEW_CODE},
+            "versionName": "${VERSION_NAME}",
+            "apkUrl": "${APK_URL}",
+            "sha256": "${SHA256}",
+            "publishedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+
+          git config user.name "ETORF Bot"
+          git config user.email "bot@etorf.app"
+          git add android/app/build.gradle src/android/releases.json
+          git commit -m "chore(release): v${VERSION_NAME} (versionCode ${NEW_CODE})" || true
+          git push origin HEAD:main || true
