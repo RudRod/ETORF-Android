@@ -31,11 +31,16 @@
    * Envoie les SMS parsés à l'API ETORF
    * Le serveur fait le matching avec les demandes et met à jour les statuts
    * @param {Array} smsList  Liste de SMS parsés
-   * @returns {Promise<{synced: number, matched: number, validated: number}>}
+   * @returns {Promise<{synced: number, matched: number, validated: number, requires_receiver_action: boolean}>}
    */
   async function pushSmsToApi(smsList) {
     if (!smsList || smsList.length === 0) {
-      return { synced: 0, matched: 0, validated: 0 };
+      return {
+        synced: 0,
+        matched: 0,
+        validated: 0,
+        requires_receiver_action: false,
+      };
     }
 
     const payload = smsList.map((sms) => ({
@@ -70,6 +75,7 @@
         synced: data.data?.synced || smsList.length,
         matched: data.data?.matched || 0,
         validated: data.data?.validated || 0,
+        requires_receiver_action: data.data?.requires_receiver_action || false,
       };
     } catch (err) {
       console.error('[Sync] pushSmsToApi error:', err);
@@ -81,10 +87,6 @@
   // Récupération des demandes en attente
   // ----------------------------------------------------------------
 
-  /**
-   * Récupère les demandes en attente de confirmation depuis l'API
-   * @returns {Promise<Array>}
-   */
   async function fetchPendingRequests() {
     try {
       const res = await fetch(
@@ -114,10 +116,6 @@
   // Récupération des livraisons en attente
   // ----------------------------------------------------------------
 
-  /**
-   * Récupère les livraisons en attente (à préciser + à confirmer)
-   * @returns {Promise<{needMax: Array, toConfirm: Array}>}
-   */
   async function fetchDeliveryRequests() {
     try {
       const res = await fetch(
@@ -150,13 +148,6 @@
   // Cycle complet de synchronisation
   // ----------------------------------------------------------------
 
-  /**
-   * Synchronisation complète :
-   * 1. Récupère les SMS non traités
-   * 2. Les envoie à l'API
-   * 3. Récupère les demandes en attente
-   * 4. Notifie le callback pour mise à jour UI
-   */
   async function fullSync(onProgress) {
     if (syncInProgress) {
       console.log('[Sync] Sync déjà en cours, ignorée');
@@ -175,27 +166,22 @@
     if (onProgress) onProgress({ stage: 'start' });
 
     try {
-      // 1. Récupérer les SMS non traités
       if (onProgress) onProgress({ stage: 'reading_sms' });
       const rawSms = await window.SmsReader.readQueuedSms();
 
-      // 2. Parser chaque SMS
       const parsedSms = rawSms.map((s) => ({
         ...s,
         parsed: window.SmsReader.parseSms(s.body),
       }));
 
-      // 3. Pousser à l'API
       if (parsedSms.length > 0) {
         if (onProgress) onProgress({ stage: 'pushing_sms', count: parsedSms.length });
         await pushSmsToApi(parsedSms);
       }
 
-      // 4. Récupérer les demandes en attente
       if (onProgress) onProgress({ stage: 'fetching_pending' });
       const pendingRequests = await fetchPendingRequests();
 
-      // 5. Mettre à jour le timestamp
       lastSyncAt = Date.now();
       localStorage.setItem(
         window.ETORF_CONFIG.STORAGE_KEYS.lastSyncAt,
@@ -230,26 +216,25 @@
 
   // ----------------------------------------------------------------
   // Gestion d'un SMS entrant en temps réel
+  // Retourne le résultat de pushSmsToApi (contient requires_receiver_action)
   // ----------------------------------------------------------------
 
-  /**
-   * Traite un SMS entrant (appelé par le listener SmsReader)
-   * Envoie immédiatement à l'API si connecté
-   */
   async function handleIncomingSms(sms) {
     if (!isOnline || !window.Auth.isLoggedIn()) {
       console.log('[Sync] SMS reçu hors ligne → stocké pour sync ultérieure');
-      return;
+      return null;
     }
 
     const parsed = window.SmsReader.parseSms(sms.body);
     const enriched = { ...sms, parsed };
 
     try {
-      await pushSmsToApi([enriched]);
+      const result = await pushSmsToApi([enriched]);
       console.log('[Sync] SMS entrant synchronisé immédiatement');
+      return result;
     } catch (err) {
       console.error('[Sync] Erreur envoi SMS entrant:', err);
+      return null;
     }
   }
 
