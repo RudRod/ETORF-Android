@@ -1,5 +1,5 @@
 /* ================================================================ */
-/* ETORF Android — Orchestration principale (avec livraison)       */
+/* ETORF Android — Orchestration principale                        */
 /* ================================================================ */
 
 (function () {
@@ -11,10 +11,11 @@
   let currentDeliveryRequests = [];
   let currentAccount = null;
 
-  // Modales — état courant
   let currentConfirmRequest = null;
   let currentDeliveryMaxRequest = null;
   let currentDeliveryConfirmRequest = null;
+
+  let deliveryCheckInterval = null;
 
   // ----------------------------------------------------------------
   // Utilitaires UI
@@ -267,6 +268,10 @@
 
     await window.Auth.logout();
     await window.SmsReader.removeSmsListener();
+    if (deliveryCheckInterval) {
+      clearInterval(deliveryCheckInterval);
+      deliveryCheckInterval = null;
+    }
     showToast('Déconnecté', 'success');
     await goToLogin();
   }
@@ -276,7 +281,6 @@
   // ----------------------------------------------------------------
 
   async function loadDashboardData() {
-    // Sync d'abord (non bloquant)
     try {
       await window.Sync.fullSync((progress) => {
         if (progress.stage === 'error') {
@@ -287,10 +291,7 @@
       console.warn('[App] Sync initiale échouée:', err);
     }
 
-    // Récupérer les demandes en attente
     const pending = await window.Sync.fetchPendingRequests();
-
-    // Récupérer aussi les livraisons à préciser / à confirmer
     const deliveries = await window.Sync.fetchDeliveryRequests();
 
     currentPendingRequests = pending || [];
@@ -368,7 +369,7 @@
   }
 
   // ----------------------------------------------------------------
-  // Rendu — Livraisons à préciser (temps max non défini)
+  // Rendu — Livraisons à préciser
   // ----------------------------------------------------------------
 
   function renderNeedMaxRequests() {
@@ -415,7 +416,7 @@
   }
 
   // ----------------------------------------------------------------
-  // Rendu — Livraisons à confirmer (deadline fixée)
+  // Rendu — Livraisons à confirmer
   // ----------------------------------------------------------------
 
   function renderDeliveryRequests() {
@@ -518,7 +519,7 @@
   }
 
   // ----------------------------------------------------------------
-  // MODALE — Confirmation paiement (existant)
+  // MODALE — Confirmation paiement
   // ----------------------------------------------------------------
 
   function openConfirmModal(reference) {
@@ -614,7 +615,7 @@
   }
 
   // ----------------------------------------------------------------
-  // NOUVELLE MODALE — Préciser temps max de livraison
+  // MODALE — Préciser temps max de livraison
   // ----------------------------------------------------------------
 
   function openDeliveryMaxModal(reference) {
@@ -646,7 +647,6 @@
       }
     `;
 
-    // Pré-remplir avec l'intervalle indicatif si présent
     $('delivery-max-hours').value = request.delivery_interval_hours || '';
     hideAlert('delivery-max-error');
 
@@ -698,7 +698,7 @@
   }
 
   // ----------------------------------------------------------------
-  // NOUVELLE MODALE — Confirmer la livraison
+  // MODALE — Confirmer la livraison
   // ----------------------------------------------------------------
 
   function openDeliveryConfirmModal(reference) {
@@ -780,7 +780,7 @@
   }
 
   // ----------------------------------------------------------------
-  // Modale mise à jour (existant)
+  // Modale mise à jour
   // ----------------------------------------------------------------
 
   function openUpdateModal(updateInfo) {
@@ -895,23 +895,87 @@
       smsList = smsList.slice(0, 20);
       localStorage.setItem('etorf_last_sms_display', JSON.stringify(smsList));
 
-      await window.Sync.handleIncomingSms(sms);
+      // Analyser le SMS et appeler /api/sync pour savoir si le receveur doit agir
+      const parsed = window.SmsReader.parseSms(sms.body);
+      let requiresAction = false;
+
+      try {
+        const result = await window.Sync.pushSmsToApi([{ ...sms, parsed }]);
+        // Le serveur renvoie processed avec requires_receiver_action
+        if (result && result.requires_receiver_action) {
+          requiresAction = true;
+        }
+      } catch (err) {
+        console.error('[App] Erreur sync SMS:', err);
+        // En cas d'erreur, on considère qu'une action est requise (sécurité)
+        requiresAction = true;
+      }
 
       if (currentView === 'dashboard') {
         await loadDashboardData();
       }
 
-      // Alerte sonore si son d'alarme disponible
-      try {
-        if (window.Capacitor?.Plugins?.SmsReader?.playAlarmSound) {
-          await window.Capacitor.Plugins.SmsReader.playAlarmSound();
+      // ⚠️ Alarme UNIQUEMENT si le receveur doit agir (validation manuelle requise)
+      if (requiresAction) {
+        try {
+          if (window.Capacitor?.Plugins?.SmsReader?.playAlarmSound) {
+            await window.Capacitor.Plugins.SmsReader.playAlarmSound();
+          }
+        } catch (err) {
+          // non bloquant
         }
-      } catch (err) {
-        // non bloquant
+        showToast('🔔 Paiement à confirmer', 'info');
+      } else {
+        // Notification silencieuse (pas d'alarme)
+        showToast('Paiement détecté ✓', 'success');
       }
-
-      showToast('Nouveau paiement détecté', 'info');
     });
+  }
+
+  // ----------------------------------------------------------------
+  // Check périodique des livraisons manuelles en attente
+  // (alarme si le receveur doit confirmer une livraison)
+  // ----------------------------------------------------------------
+
+  async function checkPendingDeliveries() {
+    if (!navigator.onLine) return;
+    if (!window.Auth.isLoggedIn()) return;
+    if (currentView === 'login' || currentView === 'loading') return;
+
+    try {
+      const deliveries = await window.Sync.fetchDeliveryRequests();
+      const toConfirm = deliveries?.toConfirm || [];
+      const needMax = deliveries?.needMax || [];
+
+      // Le receveur doit agir si :
+      // - il y a des livraisons à confirmer (temps max déjà défini)
+      // - OU des livraisons à préciser (temps max à définir)
+      const requiresAction = toConfirm.length > 0 || needMax.length > 0;
+
+      if (requiresAction) {
+        try {
+          if (window.Capacitor?.Plugins?.SmsReader?.playAlarmSound) {
+            await window.Capacitor.Plugins.SmsReader.playAlarmSound({ durationMs: 4000 });
+          }
+        } catch (err) {
+          // non bloquant
+        }
+        showToast(`📦 ${toConfirm.length + needMax.length} livraison(s) en attente`, 'info');
+      }
+    } catch (err) {
+      console.warn('[App] checkPendingDeliveries error:', err);
+    }
+  }
+
+  function startDeliveryCheckInterval() {
+    // Check toutes les 30 minutes
+    if (deliveryCheckInterval) return;
+    deliveryCheckInterval = setInterval(() => {
+      checkPendingDeliveries();
+    }, 30 * 60 * 1000);
+
+    // Premier check 1 minute après le démarrage
+    setTimeout(() => checkPendingDeliveries(), 60 * 1000);
   }
 
   // ----------------------------------------------------------------
@@ -953,6 +1017,7 @@
     }
 
     await startSmsListener();
+    startDeliveryCheckInterval();
     await goToDashboard();
 
     setTimeout(() => checkUpdateOnStartup(), 5000);
@@ -963,20 +1028,15 @@
   // ----------------------------------------------------------------
 
   function bindEvents() {
-    // Login
     $('form-login').addEventListener('submit', handleLogin);
-
-    // Logout
     $('btn-logout').addEventListener('click', handleLogout);
 
-    // Refresh
     $('btn-refresh').addEventListener('click', async () => {
       showToast('Synchronisation...', 'info');
       await loadDashboardData();
       showToast('Synchronisé ✓', 'success');
     });
 
-    // Permissions
     $('btn-perm-sms').addEventListener('click', requestSmsPermission);
     $('btn-perm-notif').addEventListener('click', requestNotifPermission);
     $('btn-perm-install').addEventListener('click', requestInstallPermission);
@@ -984,10 +1044,10 @@
     $('btn-permissions-continue').addEventListener('click', async () => {
       localStorage.setItem(window.ETORF_CONFIG.STORAGE_KEYS.permissionsAccepted, 'true');
       await startSmsListener();
+      startDeliveryCheckInterval();
       await goToDashboard();
     });
 
-    // Bottom nav
     document.querySelectorAll('.nav-item').forEach((item) => {
       item.addEventListener('click', async () => {
         const view = item.dataset.view;
@@ -996,7 +1056,6 @@
       });
     });
 
-    // Modal confirmation paiement
     $('modal-close').addEventListener('click', closeConfirmModal);
     $('modal-cancel').addEventListener('click', closeConfirmModal);
     $('modal-confirm-btn').addEventListener('click', submitConfirmation);
@@ -1004,30 +1063,22 @@
       $(id).addEventListener('change', updateConfirmButtonState);
     });
 
-    // Modal temps max livraison
     $('delivery-max-close').addEventListener('click', closeDeliveryMaxModal);
     $('delivery-max-cancel').addEventListener('click', closeDeliveryMaxModal);
     $('delivery-max-submit').addEventListener('click', submitDeliveryMax);
 
-    // Modal confirmation livraison
     $('delivery-confirm-close').addEventListener('click', closeDeliveryConfirmModal);
     $('delivery-confirm-cancel').addEventListener('click', closeDeliveryConfirmModal);
     $('delivery-confirm-submit').addEventListener('click', submitDeliveryConfirm);
 
-    // Modal mise à jour
     $('update-close').addEventListener('click', closeUpdateModal);
     $('update-later').addEventListener('click', closeUpdateModal);
     $('update-download').addEventListener('click', handleDownloadUpdate);
     $('update-install').addEventListener('click', handleInstallUpdate);
 
-    // Paramètres
     $('btn-check-update').addEventListener('click', handleCheckUpdate);
     $('btn-force-sync').addEventListener('click', handleForceSync);
   }
-
-  // ----------------------------------------------------------------
-  // Exposition globale
-  // ----------------------------------------------------------------
 
   window.App = window.App || {};
   window.App = {
@@ -1039,10 +1090,6 @@
     goToSettings,
     goToLogin,
   };
-
-  // ----------------------------------------------------------------
-  // GO
-  // ----------------------------------------------------------------
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {
